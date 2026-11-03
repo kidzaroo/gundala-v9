@@ -1,0 +1,5 @@
+-r requirements.txt
+# runtime.device: cuda (Ubuntu + NVIDIA GPU). Wheel PyPI Linux sudah membawa runtime CUDA 12.
+torch>=2.4
+# parser JSON lebih cepat untuk data_loader (opsional, otomatis dipakai bila terpasang)
+orjson>=3.10

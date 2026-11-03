@@ -18,6 +18,7 @@ from src.config import (
     SUPPORTED_ARTIFACT_POLICIES,
     SUPPORTED_BALANCING,
     SUPPORTED_CHRONO_MODES,
+    SUPPORTED_DEVICES,
     SUPPORTED_FEATURE_SETS,
     SUPPORTED_HISTORY_POLICIES,
     SUPPORTED_MODELS,
@@ -60,6 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--window-history-policy", choices=SUPPORTED_HISTORY_POLICIES,
                    help="split_isolated (main) | train_carryover (separate add-on, chronological only).")
     p.add_argument("--n-jobs", type=int, help="Workers/threads for windows and models (-1 = all cores).")
+    p.add_argument("--device", choices=SUPPORTED_DEVICES,
+                   help="cuda: XGBoost and MLP (PyTorch) on the GPU; other models stay on CPU.")
     p.add_argument("--synthetic", action="store_true",
                    help="Mark input as SYNTHETIC smoke-test data (results are NOT research results).")
     p.add_argument("--overwrite", action="store_true", help="Delete a non-empty output directory first.")
@@ -91,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         "windows.sizes": None if args.windows is None else list(args.windows),
         "windows.history_policy": args.window_history_policy,
         "runtime.n_jobs": args.n_jobs,
+        "runtime.device": args.device,
         "run_baseline": False if args.skip_baseline else None,
         "data_origin": "synthetic_smoke_test" if args.synthetic else None,
     }

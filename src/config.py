@@ -18,6 +18,7 @@ SUPPORTED_HISTORY_POLICIES = ("split_isolated", "train_carryover")
 SUPPORTED_FORMATS = ("auto", "jsonl", "json_array")
 SUPPORTED_THRESHOLD_MODES = ("fixed", "validation_f1")
 SUPPORTED_CLASS_WEIGHTS = ("none", "balanced")
+SUPPORTED_DEVICES = ("cpu", "cuda")
 STRING_SAMPLING_STRATEGIES = ("auto", "minority", "not majority", "not minority", "all")
 DEFAULT_WINDOWS = (5, 10, 15, 30, 60)
 
@@ -123,7 +124,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "logistic_regression": {"clf__C": [0.01, 0.1, 1.0, 10.0]},
         },
     },
-    "runtime": {"n_jobs": 1},
+    "runtime": {"n_jobs": 1, "device": "cpu"},
     "outputs": {"save_models": True, "save_plots": True, "top_k_importance": 20},
 }
 
@@ -264,6 +265,7 @@ def validate_config(cfg: dict) -> dict:
     if n_jobs == 0 or n_jobs < -1:
         raise ValueError("runtime.n_jobs must be -1 or a positive integer.")
     cfg["runtime"]["n_jobs"] = n_jobs
+    _require_in("runtime.device", cfg["runtime"]["device"], SUPPORTED_DEVICES)
 
     req = cfg["validation"]["required_fields"]
     unknown = [f for f in req if f not in cfg["field_mapping"]]

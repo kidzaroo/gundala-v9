@@ -55,8 +55,13 @@ def build_classifier(
     class_weight: str = "none",
     n_neg: Optional[int] = None,
     n_pos: Optional[int] = None,
+    device: str = "cpu",
 ):
-    """Create an unfitted classifier. ``params`` come from ``models.params.<name>``."""
+    """Create an unfitted classifier. ``params`` come from ``models.params.<name>``.
+
+    ``device='cuda'`` trains XGBoost on the GPU and replaces sklearn's MLP with the
+    equivalent PyTorch implementation (:mod:`.torch_mlp`); the other models stay on CPU.
+    """
     p = dict(params or {})
     if name == "random_forest":
         return RandomForestClassifier(
@@ -84,12 +89,15 @@ def build_classifier(
             extra["scale_pos_weight"] = float(n_neg) / float(n_pos)
         return XGBClassifier(
             random_state=random_seed, n_jobs=n_jobs, tree_method="hist", eval_metric="logloss",
-            objective="binary:logistic", **extra, **p,
+            objective="binary:logistic", device=device, **extra, **p,
         )
     if name == "mlp":
         if class_weight == "balanced":
             logger.warning("MLPClassifier has no class_weight support; 'balanced' is ignored for mlp.")
         p["hidden_layer_sizes"] = tuple(p.get("hidden_layer_sizes", (128, 64)))
+        if device == "cuda":
+            from .torch_mlp import TorchMLPClassifier
+            return TorchMLPClassifier(random_state=random_seed, device=device, **p)
         return MLPClassifier(random_state=random_seed, **p)
     if name == "logistic_regression":
         return LogisticRegression(
@@ -110,6 +118,7 @@ def build_pipeline(
     n_jobs: int,
     train_class_counts: Mapping[int, int],
     cv_folds_for_sampler: Optional[int] = None,
+    device: str = "cpu",
 ) -> Pipeline:
     """Build ``prep -> sampler -> expand -> clf``.
 
@@ -138,5 +147,6 @@ def build_pipeline(
     clf = build_classifier(
         model_name, model_params, random_seed, n_jobs=n_jobs, class_weight=class_weight,
         n_neg=int(train_class_counts.get(0, 0)), n_pos=int(train_class_counts.get(1, 0)),
+        device=device,
     )
     return Pipeline([("prep", prep), ("sampler", sampler), ("expand", expand), ("clf", clf)])

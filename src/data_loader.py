@@ -14,6 +14,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+
+try:  # orjson parses Zeek JSON lines several times faster; output is identical
+    from orjson import loads as _json_loads
+except ImportError:  # pragma: no cover
+    _json_loads = json.loads
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence
 
@@ -103,7 +108,7 @@ def iter_json_records(
             if not text:
                 continue
             try:
-                obj = json.loads(text)
+                obj = _json_loads(text)
             except json.JSONDecodeError:
                 yield i, None, "invalid_json"
                 continue

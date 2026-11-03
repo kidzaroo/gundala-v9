@@ -107,16 +107,32 @@ def _prepare_output_dir(path: Path, overwrite: bool) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _environment_info() -> dict:
+def _environment_info(device: str = "cpu") -> dict:
     packages = ["numpy", "pandas", "scikit-learn", "imbalanced-learn", "lightgbm", "xgboost",
-                "tldextract", "PyYAML", "matplotlib", "joblib"]
+                "tldextract", "PyYAML", "matplotlib", "joblib", "torch", "orjson"]
     versions = {}
     for p in packages:
         try:
             versions[p] = metadata.version(p)
         except metadata.PackageNotFoundError:
             versions[p] = "not installed"
-    return {"python": sys.version, "platform": platform.platform(), "packages": versions}
+    info = {"python": sys.version, "platform": platform.platform(), "packages": versions, "device": device}
+    if device == "cuda":  # torch is only imported when the GPU is used (_check_device ran before)
+        import torch
+        info["gpu"] = {"name": torch.cuda.get_device_name(0), "cuda": torch.version.cuda}
+    return info
+
+
+def _check_device(device: str) -> None:
+    """Fail early when ``runtime.device=cuda`` cannot be honoured."""
+    if device != "cuda":
+        return
+    try:
+        import torch
+    except ImportError as exc:
+        raise ValueError("runtime.device=cuda needs PyTorch with CUDA: pip install torch") from exc
+    if not torch.cuda.is_available():
+        raise ValueError("runtime.device=cuda but no CUDA GPU is visible (check nvidia-smi / CUDA_VISIBLE_DEVICES).")
 
 
 def _window_task(window: float, train_in: pd.DataFrame, test_in: pd.DataFrame, policy: str):
@@ -186,6 +202,7 @@ def run_single_experiment(
             model_name, continuous=continuous, binary=binary, categorical=categorical,
             balancing=bal, model_params=model_params, random_seed=seed, n_jobs=n_jobs,
             train_class_counts=train_counts, cv_folds_for_sampler=cv_folds,
+            device=cfg["runtime"]["device"],
         )
 
     base = make_base()
@@ -375,6 +392,7 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
     """Run all configured experiments and return the results table."""
     cfg = validate_config(cfg)
     _select_features(cfg, "sliding_window", [])  # fail early on invalid feature policy
+    _check_device(cfg["runtime"]["device"])
     out = Path(cfg["output_dir"])
     _prepare_output_dir(out, overwrite)
     seed = cfg["random_seed"]
@@ -387,7 +405,7 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
     configure_domain_extraction(cfg["domain"]["include_private_suffixes"], cfg["domain"]["local_suffixes"])
     with (out / "config_used.yaml").open("w", encoding="utf-8") as fh:
         yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
-    dump_json(_environment_info(), out / "environment.json")
+    dump_json(_environment_info(cfg["runtime"]["device"]), out / "environment.json")
 
     # 1-2. load + dedupe ------------------------------------------------------
     events, reports, availability = load_dataset(cfg)

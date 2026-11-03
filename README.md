@@ -101,6 +101,25 @@ pip install -r requirements.txt
 Diuji dengan Python 3.14, pandas 3.0, scikit-learn 1.9, imbalanced-learn 0.14, LightGBM 4.7, XGBoost 3.4, tldextract 5.3.
 Untuk reproduksi ketat, simpan versi (`pip freeze > requirements.lock`); setiap run menulis `environment.json`.
 
+### Server Ubuntu + GPU NVIDIA (mis. L20 48 GB, RAM 128 GB)
+
+```bash
+nvidia-smi                                  # driver harus terlihat (driver >= 525 untuk CUDA 12)
+pip install -r requirements-gpu.txt         # + torch (CUDA) + orjson
+python -c "import torch; print(torch.cuda.get_device_name(0))"
+```
+
+`config.yaml` memakai `runtime.n_jobs: -1` dan `runtime.device: cuda`:
+
+| Model | Perangkat saat `device: cuda` |
+|---|---|
+| XGBoost | GPU (`device="cuda"`, `tree_method="hist"`) |
+| MLP | GPU, `src/torch_mlp.py` (hyperparameter & aturan berhenti sama dengan `MLPClassifier`; inisialisasi bobot & float32 berbeda, hasil mirip tetapi tidak identik bit) |
+| Random Forest, LightGBM, Logistic Regression | CPU, semua core (`n_jobs: -1`) |
+
+Pakai `--device cpu` untuk mereproduksi hasil lama yang memakai `MLPClassifier` sklearn. Jika ada GPU lain di server, pilih dengan `CUDA_VISIBLE_DEVICES=0`.
+Run panjang sebaiknya di `tmux`/`nohup` supaya tidak terputus saat SSH lepas.
+
 ## 5. Menjalankan
 
 ```bash
@@ -131,12 +150,12 @@ pytest -q                      # semua test
 ```
 
 Opsi CLI: `--benign --tunnel --config --output --input-format --split-strategy --chronological-mode --test-size --random-seed --split-manifest
---feature-set --exclude-features --schema-artifact-policy --balancing --sampling-strategy --models --windows --skip-baseline --window-history-policy --n-jobs --synthetic --overwrite --log-level`.
+--feature-set --exclude-features --schema-artifact-policy --balancing --sampling-strategy --models --windows --skip-baseline --window-history-policy --n-jobs --device --synthetic --overwrite --log-level`.
 Prioritas konfigurasi: default kode < `config.yaml` < argumen CLI. Direktori output yang tidak kosong ditolak kecuali `--overwrite`.
 
 Default: `test_size=0.30`, `random_seed=42`, `split_strategy=stratified_random`, `balancing=random_oversampling`,
 `windows=[5,10,15,30,60]`, `models=[random_forest, lightgbm, xgboost, mlp, logistic_regression]`.
-`--n-jobs` dipakai untuk menghitung window secara paralel dan untuk thread model.
+`--n-jobs` dipakai untuk menghitung window secara paralel dan untuk thread model. `--device cuda` memindahkan XGBoost dan MLP ke GPU (default kode: `cpu`).
 
 ## 6. SLD untuk grouping
 

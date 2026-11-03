@@ -71,15 +71,11 @@ features:
   include_categorical: true      # qtype / rcode / proto (one-hot)
   feature_set: all               # all | query_only (tanpa fitur turunan respons/protokol)
   exclude: []                    # nama fitur yang dibuang, mis. [num_ttls, qtype_cat, win_ttl_mean]
-  # Field yang ketersediaannya berbeda drastis antar kelas (dihitung pada TRAIN saja) dianggap artefak
-  # perekaman: exclude = fitur turunannya dibuang | warn = hanya peringatan | off = abaikan
   schema_artifact_policy: exclude
   schema_artifact_threshold: 0.5 # selisih proporsi field-terisi antar kelas yang ditandai
 
 windows:
   sizes: [5, 10, 15, 30, 60]     # detik
-  # split_isolated : window train hanya dari train, window test hanya dari test (utama)
-  # train_carryover: EKSPERIMEN TAMBAHAN, hanya untuk split chronological
   history_policy: split_isolated
 
 run_baseline: true
@@ -155,7 +151,8 @@ tuning:
       clf__C: [0.01, 0.1, 1.0, 10.0]
 
 runtime:
-  n_jobs: 1                      # worker untuk window paralel & thread model (-1 = semua core)
+  n_jobs: -1                     # worker untuk window paralel & thread model (-1 = semua core)
+  device: cuda                   # cpu | cuda (XGBoost + MLP PyTorch di GPU; RF/LightGBM/LogReg tetap CPU)
 
 outputs:
   save_models: true
