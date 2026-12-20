@@ -1,8 +1,9 @@
+!outputs/experiment_20_tunnel_vs_hardneg_v3/
 .venv/
 .venv-lstm/
 __pycache__/
 .pytest_cache/
-outputs/
+outputs/*
 *.joblib
 data/
 .DS_Store
@@ -12,5 +13,3 @@ deploy/
 graphtunnel-repro/
 tests/
 predictions.csv
-!outputs/experiment_20_tunnel_vs_hardneg_v3/prepare_counts.json
-!outputs/experiment_20_tunnel_vs_hardneg_v3/features.parquet
