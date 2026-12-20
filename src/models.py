@@ -59,7 +59,7 @@ def build_classifier(
 ):
     """Create an unfitted classifier. ``params`` come from ``models.params.<name>``.
 
-    ``device='cuda'`` trains XGBoost on the GPU and replaces sklearn's MLP with the
+    ``device='cuda'`` trains XGBoost on the GPU (prediction on CPU) and replaces sklearn's MLP with the
     equivalent PyTorch implementation (:mod:`.torch_mlp`); the other models stay on CPU.
     """
     p = dict(params or {})
@@ -87,6 +87,8 @@ def build_classifier(
             if not n_pos:
                 raise ValueError("n_pos required for class_weight='balanced' with XGBoost.")
             extra["scale_pos_weight"] = float(n_neg) / float(n_pos)
+        if device == "cuda":  # train on the GPU, predict on the CPU (see .xgb_gpu)
+            from .xgb_gpu import GPUTrainXGBClassifier as XGBClassifier
         return XGBClassifier(
             random_state=random_seed, n_jobs=n_jobs, tree_method="hist", eval_metric="logloss",
             objective="binary:logistic", device=device, **extra, **p,

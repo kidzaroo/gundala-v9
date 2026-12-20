@@ -33,8 +33,9 @@ Dokumen lanjutan: [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) (definisi fitur, 
 | SMOTE biasa | Tidak kompatibel dengan kategorikal nominal → **error informatif** (pakai `smotenc`, atau `features.include_categorical: false`). Flag biner 0/1 diperlakukan numerik oleh `smote` (nilai sintetis bisa pecahan; keterbatasan) dan sebagai kategorikal oleh `smotenc`. `k_neighbors` diperkecil otomatis bila minoritas sedikit; error bila < 2 sampel minoritas. |
 | Class weight | Default `none`. `class_weight` + oversampling **ditolak** kecuali `balancing.allow_class_weight_with_resampling: true`. MLP tidak punya `class_weight` (diabaikan dan dicatat). |
 | Scaling | Untuk MLP dan Logistic Regression, dan untuk model lain hanya bila balancing = `smote`/`smotenc` (jarak kNN butuh skala sebanding). Di-fit pada train. |
-| Threshold | Default tetap 0.5. `threshold.mode: validation_f1` memilih threshold pada validation split **dari train**. Test tidak dipakai. |
-| Tuning | Opsional (`tuning.enabled`): `RandomizedSearchCV` pada train, seluruh pipeline (termasuk resampling) di dalam fold. Default nonaktif. |
+| Threshold | Default tetap 0.5. `threshold.mode: validation_f1` memilih threshold pada validation split **dari train**. Test tidak dipakai. Split validasi meniru strategi split utama (`group_sld`: SLD terpisah; `chronological`: validasi = bagian akhir train); `stratified_random` memakai split stratified acak. |
+| Tuning | Opsional (`tuning.enabled`): `RandomizedSearchCV` pada train, seluruh pipeline (termasuk resampling) di dalam fold. Fold meniru strategi split utama (`group_sld`: `StratifiedGroupKFold` per SLD; `chronological`: blok waktu berurutan, expanding window). Default nonaktif. |
+| Fallback validasi | Bila fold/split per strategi membuat satu sisi tanpa salah satu kelas (mis. SLD tunnel di train < `cv_folds`), dipakai split stratified acak dengan warning; metode yang benar-benar dipakai tercatat di `dataset_summary.json → validation_protocol`, `RUN_NOTES.md`, dan `model_params.json`. Fitur window untuk tuning/threshold tetap dari seluruh TRAIN (untuk `chronological`, baris validasi melihat riwayat dari bagian fit). |
 | Seed | `random_seed=42` untuk split, sampler, dan semua classifier. |
 
 ## 2. Diagram alur
@@ -113,7 +114,7 @@ python -c "import torch; print(torch.cuda.get_device_name(0))"
 
 | Model | Perangkat saat `device: cuda` |
 |---|---|
-| XGBoost | GPU (`device="cuda"`, `tree_method="hist"`) |
+| XGBoost | training di GPU (`device="cuda"`, `tree_method="hist"`); setelah `fit` booster dipindah ke CPU sehingga `predict_proba` jalan di CPU (`src/xgb_gpu.py`; input pipeline berupa NumPy, jadi prediksi di GPU hanya menambah salinan data) |
 | MLP | GPU, `src/torch_mlp.py` (hyperparameter & aturan berhenti sama dengan `MLPClassifier`; inisialisasi bobot & float32 berbeda, hasil mirip tetapi tidak identik bit) |
 | Random Forest, LightGBM, Logistic Regression | CPU, semua core (`n_jobs: -1`) |
 
@@ -149,13 +150,31 @@ python main.py --benign data/synthetic/benign.json --tunnel data/synthetic/tunne
 pytest -q                      # semua test
 ```
 
-Opsi CLI: `--benign --tunnel --config --output --input-format --split-strategy --chronological-mode --test-size --random-seed --split-manifest
+Opsi CLI: `--benign --tunnel --hard-negative-stream --hard-negative-manifest --config --output --input-format --split-strategy --chronological-mode --test-size --random-seed --split-manifest
 --feature-set --exclude-features --schema-artifact-policy --balancing --sampling-strategy --models --windows --skip-baseline --window-history-policy --n-jobs --device --synthetic --overwrite --log-level`.
 Prioritas konfigurasi: default kode < `config.yaml` < argumen CLI. Direktori output yang tidak kosong ditolak kecuali `--overwrite`.
 
 Default: `test_size=0.30`, `random_seed=42`, `split_strategy=stratified_random`, `balancing=random_oversampling`,
 `windows=[5,10,15,30,60]`, `models=[random_forest, lightgbm, xgboost, mlp, logistic_regression]`.
 `--n-jobs` dipakai untuk menghitung window secara paralel dan untuk thread model. `--device cuda` memindahkan XGBoost dan MLP ke GPU (default kode: `cpu`).
+
+### Evaluasi hard negative
+
+`--hard-negative-stream` dan `--hard-negative-manifest` menilai traffic benign yang sering salah terdeteksi. Query
+dengan `role=holdout` (default) hanya dinilai setelah model dan threshold final terbentuk. Query dengan `role=train` ditambahkan
+ke TRAIN sebagai label 0 setelah split, sehingga test set biasa tidak berubah. Query dengan `role=final` tidak dilatih dan tidak dinilai pada run tersebut. Satu SLD hanya boleh punya satu role.
+Fitur window dihitung dari seluruh stream. Kolom manifes: `query`, `category`, opsional `subcategory` dan `role`.
+
+```bash
+python main.py --benign data/benign-gt.json --tunnel data/tunnel-gt.json --config config.yaml \
+    --hard-negative-stream data/benign_preprocessed.json \
+    --hard-negative-manifest data/hard_negative_domains.csv --output outputs/experiment_06_gt
+```
+
+Output: `hard_negative_results.csv` dan `hard_negative_summary.json` di direktori run, serta
+`hard_negative_by_query.csv`, `hard_negative_by_sld.csv`, dan `hard_negative_by_category.csv` per eksperimen.
+Prediksi 0 adalah true negative, prediksi 1 adalah false positive. Scope `query_not_in_train` dan `sld_not_in_train`
+memisahkan nama yang sudah ada di TRAIN pada run tersebut.
 
 ## 6. SLD untuk grouping
 
@@ -187,7 +206,8 @@ outputs/experiment_01/
 ├── config_used.yaml            # konfigurasi final (setelah override CLI)
 ├── environment.json            # versi Python & paket
 ├── RUN_NOTES.md                # ringkasan kebijakan + caveat run ini
-├── figures/compare_<metrik>.png
+├── window_selection.csv        # window optimum per model, dipilih dari validation TRAIN (METHODOLOGY §4)
+├── figures/compare_<metrik>.png, window_selection.png
 └── experiments/<approach>_w<WW>_<model>/      # mis. sliding_window_w10_lightgbm
     ├── model_pipeline.joblib   # imblearn Pipeline ter-fit (preprocessing + classifier)
     ├── model_params.json       # parameter classifier/sampler, threshold, hasil tuning
@@ -201,7 +221,8 @@ outputs/experiment_01/
 
 Kolom `results.csv` wajib (sesuai spesifikasi) ditambah: `n_features_transformed`, `threshold`, `threshold_mode`, `class_weight_policy`,
 `preprocessing_seconds`, `model_inference_seconds`, `feature_extraction_test_seconds`, `batch_end_to_end_ms_per_event`, `tuning_enabled`,
-`tuning_seconds`, `roc_auc_note`, `train_{neg,pos}_{before,after}`, `data_origin`, `experiment_dir`.
+`tuning_seconds`, `roc_auc_note`, `train_{neg,pos}_{before,after}`, `data_origin`, `experiment_dir`,
+`selection_metric`, `selection_val_score`, `selection_n_validation` (skor validation untuk pemilihan window).
 
 Definisi waktu (**bukan latensi streaming end-to-end**):
 
@@ -214,6 +235,8 @@ Definisi waktu (**bukan latensi streaming end-to-end**):
 | `inference_seconds` | `preprocessing_seconds + model_inference_seconds` |
 | `inference_ms_per_event` | `inference_seconds * 1000 / n_test` |
 | `batch_end_to_end_ms_per_event` | `(feature_extraction_test + inference_seconds) * 1000 / n_test` (batch offline) |
+
+**Detection latency** berbeda dari kolom di atas: ini selang waktu dari event tunnel pertama suatu sesi sampai alert pertama, ditambah rtt dan waktu komputasi 1 event. `benchmark_latency.py` menghitungnya dari model tersimpan; hasil dan definisinya ada di `outputs/detection_latency/DETECTION_LATENCY.md`.
 
 ## 8. Pengujian
 

@@ -128,6 +128,61 @@ def test_existing_output_dir_is_not_overwritten(two_runs):
         run_experiments(copy.deepcopy(cfg))
 
 
+def test_window_selection_uses_validation_from_train(two_runs):
+    from pathlib import Path
+
+    cfg, res = two_runs[0]
+    assert (res.selection_metric == "average_precision").all()
+    assert res.selection_val_score.notna().all()
+    n_val = res.selection_n_validation.iloc[0]
+    assert (res.selection_n_validation == n_val).all()           # one inner split for every config
+    assert 0 < n_val < res.n_train_original.iloc[0]               # carved out of TRAIN, not test
+
+    chosen = pd.read_csv(Path(cfg["output_dir"]) / "window_selection.csv")
+    assert set(chosen.model) == set(res.model) and chosen.model.is_unique
+    for r in chosen.itertuples():
+        sw = res[(res.model == r.model) & (res.approach == "sliding_window")]
+        best = sw.selection_val_score.max()
+        assert r.optimal_window_seconds == sw[sw.selection_val_score == best].window_seconds.min()
+
+
+def test_inner_validation_split_is_disjoint_subset_of_train(base_config):
+    from src.data_loader import load_dataset
+    from src.experiment import _inner_validation_split
+    from src.split import split_events
+
+    for strategy in ("stratified_random", "chronological", "group_sld"):
+        cfg = validate_config(copy.deepcopy(base_config))
+        cfg["split"]["strategy"] = strategy
+        cfg["split"]["chronological_mode"] = "per_class"
+        events, _, _ = load_dataset(cfg)
+        train, _ = split_events(events, strategy, 0.3, 42, "per_class")
+        inner = _inner_validation_split(cfg, train)
+        if strategy == "group_sld":
+            # synthetic data: only one tunnel SLD left in TRAIN -> no valid inner split, selection skipped
+            assert train.loc[train.label == 1, "query"].str.split(".").str[-2:].str.join(".").nunique() == 1
+            assert inner is None
+            continue
+        fit, val = inner
+        assert len(set(fit) & set(val)) == 0 and len(fit) + len(val) == len(train)
+        assert set(train.label.iloc[val]) == {0, 1}
+
+
+def test_select_optimal_windows_prefers_smaller_window_on_tie():
+    from src.evaluation import select_optimal_windows
+
+    rows = [("baseline", 0, 0.80), ("sliding_window", 5, 0.90), ("sliding_window", 30, 0.95),
+            ("sliding_window", 60, 0.95)]
+    res = pd.DataFrame([{
+        "model": "m", "approach": a, "window_seconds": w, "selection_val_score": s,
+        "selection_n_validation": 10, "experiment_id": f"{a}_{w}", "f1": 0.0, "recall": 0.0,
+        "precision": 0.0, "false_positive_rate": 0.0, "roc_auc": 0.0, "average_precision": 0.0,
+    } for a, w, s in rows])
+    out = select_optimal_windows(res, "average_precision")
+    assert out.optimal_window_seconds.tolist() == [30]
+    assert out.val_score_baseline.tolist() == [0.80]
+
+
 def test_window_features_differ_from_baseline_feature_count(two_runs):
     _, res = two_runs[0]
     base = res[(res.approach == "baseline")].n_features.iloc[0]

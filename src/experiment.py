@@ -9,7 +9,10 @@ Order of operations (leakage-safe):
 5. window features: train windows from TRAIN events only, test windows from TEST events
    only (``split_isolated``); optional ``train_carryover`` for chronological splits
 6. per model/config: imblearn Pipeline (impute/scale/encode -> resample -> classifier)
-   fit on TRAIN only; evaluate on the untouched test set
+   fit on TRAIN only; evaluate on the untouched test set. Tuning folds and the threshold
+   split of TRAIN mirror the outer strategy (SLD groups for ``group_sld``, later blocks for
+   ``chronological``); if that leaves a side without both classes they fall back to
+   stratified splits, which is logged and recorded in ``validation_protocol``.
 """
 
 from __future__ import annotations
@@ -43,12 +46,21 @@ from .evaluation import (
     plot_metric_comparison,
     plot_pr_curve,
     plot_roc_curve,
+    plot_window_selection,
     positive_class_proba,
     save_feature_importance,
+    select_optimal_windows,
     select_threshold_on_validation,
     transform_before_classifier,
 )
 from .feature_extraction import FORBIDDEN_FEATURE_COLUMNS, add_event_features
+from .hard_negative import (
+    HardNegativeSet,
+    evaluate_hard_negative,
+    prepare_hard_negative,
+    training_rows,
+    write_hard_negative_results,
+)
 from .feature_policy import (
     FeatureSelection,
     leakage_audit,
@@ -63,6 +75,7 @@ from .split import (
     deduplicate,
     split_events,
     summarize_split,
+    validation_folds,
 )
 from .window_features import (
     WINDOW_FEATURE_COLUMNS,
@@ -85,6 +98,7 @@ RESULT_COLUMNS = [
     "batch_end_to_end_ms_per_event", "tuning_enabled", "tuning_seconds", "roc_auc_note",
     "train_neg_before", "train_pos_before", "train_neg_after", "train_pos_after",
     "data_origin", "experiment_dir",
+    "selection_metric", "selection_val_score", "selection_n_validation",
 ]
 
 
@@ -149,6 +163,78 @@ def _window_task(window: float, train_in: pd.DataFrame, test_in: pd.DataFrame, p
     return window, train_w, test_w, train_s, test_s
 
 
+def _inner_validation_split(
+    cfg: dict, train: pd.DataFrame, size: Optional[float] = None,
+    failure_note: str = "Window selection skipped",
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Positions ``(fit, val)`` of an inner split of TRAIN made with the outer split strategy.
+
+    Mirrors the outer protocol so the validation score reflects the same kind of generalisation
+    (unseen SLDs for ``group_sld``, later traffic for ``chronological``). ``size`` defaults to
+    ``window_selection.validation_size``. Returns ``None`` (with a warning) when the strategy
+    cannot produce both classes on each side.
+    """
+    size = cfg["window_selection"]["validation_size"] if size is None else size
+    try:
+        fit, val = split_events(train, cfg["split"]["strategy"], size,
+                                cfg["random_seed"], cfg["split"]["chronological_mode"])
+    except ValueError as exc:
+        logger.warning("%s: inner validation split of TRAIN failed (%s)", failure_note, exc)
+        return None
+    ids = train["event_id"]
+    return np.flatnonzero(ids.isin(set(fit["event_id"]))), np.flatnonzero(ids.isin(set(val["event_id"])))
+
+
+@dataclass
+class ValidationProtocol:
+    """Splits of TRAIN used for tuning and threshold selection (positions in TRAIN).
+
+    ``None`` means the stratified random default (always for ``stratified_random``, or as a
+    fallback when the outer strategy cannot give both classes on each side).
+    """
+    tuning_folds: Optional[list[tuple[np.ndarray, np.ndarray]]]
+    tuning_method: str
+    threshold_split: Optional[tuple[np.ndarray, np.ndarray]]
+    threshold_method: str
+
+    def to_dict(self) -> dict:
+        return {"tuning_cv": self.tuning_method, "threshold_split": self.threshold_method}
+
+
+def _validation_protocol(cfg: dict, train: pd.DataFrame) -> ValidationProtocol:
+    """Tuning folds and threshold split of TRAIN that mirror the outer split strategy."""
+    strategy = cfg["split"]["strategy"]
+    tun, thr = cfg["tuning"], cfg["threshold"]
+    folds, tuning_method = None, "not_used"
+    if tun["enabled"]:
+        tuning_method = "stratified"
+        if strategy != "stratified_random":
+            folds = validation_folds(train, strategy, int(tun["cv_folds"]), cfg["random_seed"],
+                                     cfg["split"]["chronological_mode"])
+            if folds is None:
+                tuning_method = "stratified (fallback)"
+                logger.warning("Tuning: %d %s folds of TRAIN would miss a class; falling back to "
+                               "StratifiedKFold (scores optimistic).", int(tun["cv_folds"]), strategy)
+            else:
+                tuning_method = strategy
+    split, threshold_method = None, "not_used"
+    if thr["mode"] == "validation_f1":
+        threshold_method = "stratified"
+        if strategy != "stratified_random":
+            split = _inner_validation_split(cfg, train, float(thr["validation_size"]),
+                                            "Threshold split falls back to stratified")
+            threshold_method = strategy if split is not None else "stratified (fallback)"
+    return ValidationProtocol(folds, tuning_method, split, threshold_method)
+
+
+def _with_extra_fit(split: tuple[np.ndarray, np.ndarray], n_base: int, n_extra: int) -> tuple[np.ndarray, np.ndarray]:
+    """Append rows ``n_base .. n_base + n_extra`` (role=train hard negatives) to the fit side only."""
+    fit, val = split
+    if n_extra:
+        fit = np.concatenate([fit, np.arange(n_base, n_base + n_extra)])
+    return fit, val
+
+
 def _experiment_id(approach: str, window: int, model: str) -> str:
     return f"{approach}_w{int(window):02d}_{model}"
 
@@ -180,8 +266,20 @@ def run_single_experiment(
     history_policy: str,
     n_jobs: int,
     dropped_features: Optional[dict] = None,
+    hard_negative: Optional[HardNegativeSet] = None,
+    selection: Optional[tuple[pd.DataFrame, np.ndarray, pd.DataFrame, np.ndarray]] = None,
+    tuning_cv: Optional[list[tuple[np.ndarray, np.ndarray]]] = None,
+    threshold_split: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    protocol: Optional[dict] = None,
 ) -> dict:
-    """Fit on TRAIN, evaluate on TEST, save all artefacts of one configuration."""
+    """Fit on TRAIN, evaluate on TEST, save all artefacts of one configuration.
+
+    ``selection = (X_fit, y_fit, X_val, y_val)`` comes from an inner split of TRAIN; its score
+    is used to choose the window and is computed without touching the test set.
+    ``tuning_cv`` (fold positions in ``X_train``) and ``threshold_split`` replace the stratified
+    defaults so tuning and threshold follow the outer split strategy; ``protocol`` names them.
+    """
+    protocol = protocol or {"tuning_cv": "stratified", "threshold_split": "stratified"}
     seed = cfg["random_seed"]
     bal = cfg["balancing"]
     tun = cfg["tuning"]
@@ -215,7 +313,8 @@ def run_single_experiment(
             n_iter = min(int(tun["n_iter"]), int(np.prod([len(v) for v in grid.values()])))
             search = RandomizedSearchCV(
                 base, param_distributions=grid, n_iter=n_iter, scoring=tun["scoring"],
-                cv=StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=seed),
+                cv=(tuning_cv if tuning_cv is not None
+                    else StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=seed)),
                 random_state=seed, n_jobs=1, refit=False, error_score="raise",
             )
             t0 = time.perf_counter()
@@ -230,10 +329,24 @@ def run_single_experiment(
     threshold_info: dict = {}
     if thr_cfg["mode"] == "validation_f1":
         threshold, threshold_info = select_threshold_on_validation(
-            lambda: clone(base), X_train, y_train, float(thr_cfg["validation_size"]), seed
+            lambda: clone(base), X_train, y_train, float(thr_cfg["validation_size"]), seed,
+            split=threshold_split, method=protocol["threshold_split"],
         )
     else:
         threshold = float(thr_cfg["value"])
+
+    # -- window-selection score: same (tuned) pipeline fit on inner-fit, scored on inner-val
+    selection_metric = cfg["window_selection"]["metric"]
+    selection_score, selection_info = float("nan"), {}
+    if selection is not None:
+        X_fit, y_sel_fit, X_val, y_val = selection
+        sel_pipe = clone(base)
+        sel_pipe.fit(X_fit, y_sel_fit)
+        val_proba = positive_class_proba(sel_pipe.named_steps["clf"], transform_before_classifier(sel_pipe, X_val))
+        selection_info = compute_metrics(y_val, val_proba, threshold)
+        selection_info.pop("y_pred")
+        selection_info["n_fit"], selection_info["n_validation"] = int(len(y_sel_fit)), int(len(y_val))
+        selection_score = float(selection_info[selection_metric])
 
     # -- final fit on the whole training set
     pipeline = clone(base)
@@ -291,6 +404,7 @@ def run_single_experiment(
         },
         "class_weight_policy": policy_text,
         "tuning_best_params": best_params,
+        "tuning_cv": protocol["tuning_cv"],
         "threshold": threshold, "threshold_selection": threshold_info,
     }, experiment_dir / "model_params.json")
     dump_json({
@@ -311,9 +425,15 @@ def run_single_experiment(
                "training_seconds": training_seconds, "preprocessing_seconds": preprocessing_seconds,
                "model_inference_seconds": model_inference_seconds,
                "inference_seconds": inference_seconds,
-               "feature_extraction_seconds": fe_seconds}, experiment_dir / "metrics.json")
+               "feature_extraction_seconds": fe_seconds,
+               "window_selection_validation": selection_info}, experiment_dir / "metrics.json")
     if cfg["outputs"]["save_models"]:
         joblib.dump(pipeline, experiment_dir / "model_pipeline.joblib")
+    if hard_negative is not None:  # holdout scoring: the pipeline and threshold are final here
+        evaluate_hard_negative(
+            hard_negative, pipeline, list(X_train.columns), threshold, experiment_id=experiment_id,
+            model=model_name, approach=approach, window_seconds=window_seconds, experiment_dir=experiment_dir,
+        )
 
     n_test = len(y_test)
     row = {
@@ -343,6 +463,9 @@ def run_single_experiment(
         "train_neg_before": before.get(0, 0), "train_pos_before": before.get(1, 0),
         "train_neg_after": after.get(0, 0), "train_pos_after": after.get(1, 0),
         "data_origin": cfg["data_origin"], "experiment_dir": str(experiment_dir),
+        "selection_metric": selection_metric if selection is not None else "not_run",
+        "selection_val_score": selection_score,
+        "selection_n_validation": selection_info.get("n_validation", 0),
     }
     return row
 
@@ -358,7 +481,8 @@ def build_event_tables(train_raw: pd.DataFrame, test_raw: pd.DataFrame, availabi
     return EventTables(train, test, fe_train, fe_test)
 
 
-def _write_run_notes(cfg: dict, out: Path, artifact_fields: list[str], audit_warnings: list[str]) -> None:
+def _write_run_notes(cfg: dict, out: Path, artifact_fields: list[str], audit_warnings: list[str],
+                     protocol: ValidationProtocol) -> None:
     feats = cfg["features"]
     lines = [
         "# Run notes", "",
@@ -367,6 +491,8 @@ def _write_run_notes(cfg: dict, out: Path, artifact_fields: list[str], audit_war
         f"* window history policy: `{cfg['windows']['history_policy']}`",
         f"* balancing: `{cfg['balancing']['method']}` (sampling_strategy={cfg['balancing']['sampling_strategy']})",
         f"* threshold mode: `{cfg['threshold']['mode']}`",
+        f"* validation protocol of TRAIN: tuning CV `{protocol.tuning_method}`, "
+        f"threshold split `{protocol.threshold_method}`",
         f"* feature_set: `{feats['feature_set']}`, excluded by user: {feats['exclude']}",
         f"* schema-artefact policy: `{feats['schema_artifact_policy']}` "
         f"(threshold {feats['schema_artifact_threshold']}); flagged fields: {artifact_fields or 'none'}", "",
@@ -393,6 +519,9 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
     cfg = validate_config(cfg)
     _select_features(cfg, "sliding_window", [])  # fail early on invalid feature policy
     _check_device(cfg["runtime"]["device"])
+    for path in cfg["hard_negative"].values():
+        if path and not Path(path).is_file():
+            raise FileNotFoundError(f"Hard-negative input not found: {path}")
     out = Path(cfg["output_dir"])
     _prepare_output_dir(out, overwrite)
     seed = cfg["random_seed"]
@@ -450,6 +579,8 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
     y_train = tables.train["label"].to_numpy()
     y_test = tables.test["label"].to_numpy()
     test_ids = tables.test["event_id"].to_numpy()
+    protocol = _validation_protocol(cfg, tables.train)
+    logger.info("Validation protocol: %s", protocol.to_dict())
 
     base_sel = _select_features(cfg, "baseline", artifact_fields)
     audit = leakage_audit(tables.train, tables.test, base_sel.continuous, base_sel.binary,
@@ -477,6 +608,7 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
         },
         "schema_artifact_audit": artifact_report,
         "leakage_audit": audit,
+        "validation_protocol": protocol.to_dict(),
         "split_limitations": {
             "stratified_random": "ignores temporal dependence and repeated domains; window history is "
                                  "thinned differently in train (~70%) and test (~30%).",
@@ -485,7 +617,7 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
                              "need chronological_mode=per_class.",
         }[cfg["split"]["strategy"]],
     }, out / "dataset_summary.json")
-    _write_run_notes(cfg, out, artifact_fields, audit["warnings"])
+    _write_run_notes(cfg, out, artifact_fields, audit["warnings"], protocol)
 
     # 5. window features ------------------------------------------------------
     windows = list(cfg["windows"]["sizes"])
@@ -499,6 +631,27 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
         )
         for w, train_w, test_w, s_train, s_test in outputs:
             window_data[w] = {"train": train_w, "test": test_w, "seconds_train": s_train, "seconds_test": s_test}
+
+    # 5a. inner validation split of TRAIN for window selection ---------------
+    # Window features of inner-fit and inner-val are computed separately, with the same history
+    # policy as train/test, so validation sees the same window protocol as the test set.
+    inner = None
+    inner_windows: dict[int, dict] = {}
+    if cfg["window_selection"]["enabled"] and windows and cfg["models"]["enabled"]:
+        inner = _inner_validation_split(cfg, tables.train)
+    if inner is not None:
+        fit_in = tables.train[WINDOW_INPUT_COLUMNS].iloc[inner[0]]
+        val_in = tables.train[WINDOW_INPUT_COLUMNS].iloc[inner[1]]
+        for w, fit_w, val_w, _, _ in Parallel(n_jobs=n_jobs)(
+            delayed(_window_task)(w, fit_in, val_in, history_policy) for w in windows
+        ):
+            inner_windows[w] = {"fit": fit_w, "val": val_w}
+
+    # 5b. optional hard-negative set (evaluation only) ------------------------
+    hard_negative = None
+    if cfg["hard_negative"]["manifest_path"]:
+        hard_negative = prepare_hard_negative(cfg, availability, tables.train, windows, n_jobs)
+        dump_json(hard_negative.report, out / "hard_negative_summary.json")
 
     # 6. train + evaluate -----------------------------------------------------
     configs: list[tuple[str, int]] = []
@@ -520,15 +673,42 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
             X_test = pd.concat([X_test, wd["test"][sel.window_columns]], axis=1)
             fe_seconds += wd["seconds_train"] + wd["seconds_test"]
             fe_test_seconds += wd["seconds_test"]
+        y_fit = y_train
+        extra = None
+        if hard_negative is not None and hard_negative.train_mask.any():
+            extra = training_rows(hard_negative, approach, w, X_train.columns)
+            X_train = pd.concat([X_train, extra], ignore_index=True)
+            y_fit = np.concatenate([y_train, np.zeros(len(extra), dtype=y_train.dtype)])
+        selection = None
+        if inner is not None:
+            fit_pos, val_pos = inner
+            X_sel_fit = tables.train[sel.event_columns].iloc[fit_pos]
+            X_sel_val = tables.train[sel.event_columns].iloc[val_pos]
+            if approach == "sliding_window":
+                X_sel_fit = pd.concat([X_sel_fit, inner_windows[w]["fit"][sel.window_columns]], axis=1)
+                X_sel_val = pd.concat([X_sel_val, inner_windows[w]["val"][sel.window_columns]], axis=1)
+            y_sel_fit = y_train[fit_pos]
+            if extra is not None:  # role=train hard negatives are training rows: inner-fit only
+                X_sel_fit = pd.concat([X_sel_fit, extra], ignore_index=True)
+                y_sel_fit = np.concatenate([y_sel_fit, np.zeros(len(extra), dtype=y_train.dtype)])
+            selection = (X_sel_fit, y_sel_fit, X_sel_val, y_train[val_pos])
+        # tuning / threshold splits of TRAIN; role=train hard negatives go to the fit side only
+        n_base, n_extra = len(tables.train), 0 if extra is None else len(extra)
+        tuning_cv = (None if protocol.tuning_folds is None
+                     else [_with_extra_fit(f, n_base, n_extra) for f in protocol.tuning_folds])
+        threshold_split = (None if protocol.threshold_split is None
+                           else _with_extra_fit(protocol.threshold_split, n_base, n_extra))
         for model_name in cfg["models"]["enabled"]:
             exp_dir = out / "experiments" / _experiment_id(approach, w, model_name)
             logger.info("Running %s", exp_dir.name)
             row = run_single_experiment(
                 cfg=cfg, model_name=model_name, approach=approach, window_seconds=w,
-                X_train=X_train, X_test=X_test, y_train=y_train, y_test=y_test,
+                X_train=X_train, X_test=X_test, y_train=y_fit, y_test=y_test,
                 test_event_ids=test_ids, groups=groups, fe_seconds=fe_seconds,
                 fe_test_seconds=fe_test_seconds, experiment_dir=exp_dir,
                 history_policy=history_policy, n_jobs=n_jobs, dropped_features=sel.dropped,
+                hard_negative=hard_negative, selection=selection,
+                tuning_cv=tuning_cv, threshold_split=threshold_split, protocol=protocol.to_dict(),
             )
             rows.append(row)
             logger.info("  f1=%.4f recall=%.4f fpr=%.4f roc_auc=%s", row["f1"], row["recall"],
@@ -536,6 +716,18 @@ def run_experiments(cfg: dict, overwrite: bool = False) -> pd.DataFrame:
 
     results = pd.DataFrame(rows, columns=RESULT_COLUMNS)
     results.to_csv(out / "results.csv", index=False)
+    if hard_negative is not None:
+        write_hard_negative_results(hard_negative, out)
+    if inner is not None:
+        metric = cfg["window_selection"]["metric"]
+        chosen = select_optimal_windows(results, metric)
+        chosen.to_csv(out / "window_selection.csv", index=False)
+        for r in chosen.itertuples(index=False):
+            logger.info("Optimal window %s: W=%ss (validation %s=%.4f, baseline=%.4f)", r.model,
+                        r.optimal_window_seconds, metric, r.val_score, r.val_score_baseline)
+        if cfg["outputs"]["save_plots"]:
+            (out / "figures").mkdir(parents=True, exist_ok=True)
+            plot_window_selection(results, metric, out / "figures" / "window_selection.png")
     if cfg["outputs"]["save_plots"]:
         plot_metric_comparison(results, out / "figures")
     logger.info("Done. Results: %s", out / "results.csv")

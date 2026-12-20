@@ -90,25 +90,33 @@ def select_threshold_on_validation(
     y_train: np.ndarray,
     validation_size: float,
     random_seed: int,
+    split: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    method: str = "stratified",
 ) -> tuple[float, dict]:
     """Pick the F1-maximising threshold using a validation split carved out of TRAIN.
 
-    A fresh pipeline is fit on the remaining train part (resampling applies there only);
-    the validation part is never resampled and the test set is never touched.
+    ``split = (fit_idx, val_idx)`` (positions in ``X_train``) is used when given, e.g. a split
+    that mirrors the outer strategy; otherwise a stratified random split of ``validation_size``.
+    A fresh pipeline is fit on the fit part (resampling applies there only); the validation
+    part is never resampled and the test set is never touched.
     """
-    idx = np.arange(len(y_train))
-    fit_idx, val_idx = train_test_split(
-        idx, test_size=validation_size, random_state=random_seed, stratify=y_train, shuffle=True
-    )
+    if split is not None:
+        fit_idx, val_idx = split
+    else:
+        idx = np.arange(len(y_train))
+        fit_idx, val_idx = train_test_split(
+            idx, test_size=validation_size, random_state=random_seed, stratify=y_train, shuffle=True
+        )
     pipe = make_pipeline()
     pipe.fit(X_train.iloc[fit_idx], y_train[fit_idx])  # type: ignore[attr-defined]
     proba = positive_class_proba(pipe.named_steps["clf"], _transform_before_clf(pipe, X_train.iloc[val_idx]))  # type: ignore[attr-defined]
     prec, rec, thr = precision_recall_curve(y_train[val_idx], proba)
     if len(thr) == 0:
-        return 0.5, {"note": "degenerate validation set; fell back to 0.5"}
+        return 0.5, {"note": "degenerate validation set; fell back to 0.5", "method": method}
     f1 = 2 * prec[:-1] * rec[:-1] / np.clip(prec[:-1] + rec[:-1], 1e-12, None)
     best = int(np.argmax(f1))
-    return float(thr[best]), {"validation_f1": float(f1[best]), "n_validation": int(len(val_idx))}
+    return float(thr[best]), {"validation_f1": float(f1[best]), "n_validation": int(len(val_idx)),
+                              "method": method}
 
 
 def _transform_before_clf(pipeline, X):
@@ -246,6 +254,58 @@ def plot_metric_comparison(results: pd.DataFrame, out_dir: Path) -> list[Path]:
         plt.close(fig)
         paths.append(path)
     return paths
+
+
+def select_optimal_windows(results: pd.DataFrame, metric: str) -> pd.DataFrame:
+    """Per model, the window with the best VALIDATION score (``selection_val_score``).
+
+    Ties go to the smaller window (less state, earlier full window). Test metrics of the chosen
+    configuration are copied for reporting only; they never influence the choice.
+    """
+    rows = []
+    for model, part in results.groupby("model", sort=False):
+        sw = part[(part["approach"] == "sliding_window") & part["selection_val_score"].notna()]
+        if sw.empty:
+            continue
+        best = sw.sort_values(["selection_val_score", "window_seconds"], ascending=[False, True]).iloc[0]
+        base = part.loc[part["approach"] == "baseline", "selection_val_score"]
+        rows.append({
+            "model": model,
+            "selection_metric": metric,
+            "optimal_window_seconds": best["window_seconds"],
+            "val_score": best["selection_val_score"],
+            "val_score_baseline": float(base.iloc[0]) if len(base) else float("nan"),
+            "val_scores_by_window": json.dumps(
+                {str(w): float(s) for w, s in zip(sw["window_seconds"], sw["selection_val_score"])}
+            ),
+            "n_validation": int(best["selection_n_validation"]),
+            "experiment_id": best["experiment_id"],
+            **{f"test_{m}": best[m] for m in
+               ("f1", "recall", "precision", "false_positive_rate", "roc_auc", "average_precision")},
+        })
+    return pd.DataFrame(rows)
+
+
+def plot_window_selection(results: pd.DataFrame, metric: str, path: Path) -> bool:
+    """Validation score vs. window size, one line per model; baseline as a dashed level."""
+    sw = results[(results["approach"] == "sliding_window") & results["selection_val_score"].notna()]
+    if sw.empty:
+        return False
+    fig, ax = plt.subplots(figsize=(6, 4))
+    for model, part in sw.groupby("model", sort=False):
+        part = part.sort_values("window_seconds")
+        line, = ax.plot(part["window_seconds"], part["selection_val_score"], marker="o", label=model)
+        base = results[(results["model"] == model) & (results["approach"] == "baseline")]["selection_val_score"]
+        if len(base) and base.notna().all():
+            ax.axhline(float(base.iloc[0]), color=line.get_color(), linestyle="--", linewidth=0.8)
+    ax.set_xlabel("Window size W (seconds)")
+    ax.set_ylabel(f"Validation {metric} (from TRAIN)")
+    ax.set_title("Window selection (dashed = baseline)", fontsize=9)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    return True
 
 
 def dump_json(obj, path: Path) -> None:

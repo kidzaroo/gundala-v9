@@ -19,6 +19,7 @@ SUPPORTED_FORMATS = ("auto", "jsonl", "json_array")
 SUPPORTED_THRESHOLD_MODES = ("fixed", "validation_f1")
 SUPPORTED_CLASS_WEIGHTS = ("none", "balanced")
 SUPPORTED_DEVICES = ("cpu", "cuda")
+SUPPORTED_SELECTION_METRICS = ("average_precision", "roc_auc", "f1")
 STRING_SAMPLING_STRATEGIES = ("auto", "minority", "not majority", "not minority", "all")
 DEFAULT_WINDOWS = (5, 10, 15, 30, 60)
 
@@ -74,6 +75,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "schema_artifact_threshold": 0.5,
     },
     "windows": {"sizes": list(DEFAULT_WINDOWS), "history_policy": "split_isolated"},
+    # Optimal window per model, chosen on an inner validation split of TRAIN (never on test).
+    "window_selection": {"enabled": True, "metric": "average_precision", "validation_size": 0.2},
     "run_baseline": True,
     "balancing": {
         "method": "random_oversampling",
@@ -124,6 +127,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "logistic_regression": {"clf__C": [0.01, 0.1, 1.0, 10.0]},
         },
     },
+    "hard_negative": {"stream_path": None, "manifest_path": None},
     "runtime": {"n_jobs": 1, "device": "cpu"},
     "outputs": {"save_models": True, "save_plots": True, "top_k_importance": 20},
 }
@@ -217,6 +221,11 @@ def validate_config(cfg: dict) -> dict:
     cfg["features"]["schema_artifact_threshold"] = art_thr
     cfg["features"]["exclude"] = list(cfg["features"].get("exclude") or [])
     _require_in("windows.history_policy", cfg["windows"]["history_policy"], SUPPORTED_HISTORY_POLICIES)
+    _require_in("window_selection.metric", cfg["window_selection"]["metric"], SUPPORTED_SELECTION_METRICS)
+    sel_size = float(cfg["window_selection"]["validation_size"])
+    if not 0.0 < sel_size < 1.0:
+        raise ValueError("window_selection.validation_size must be in (0, 1).")
+    cfg["window_selection"]["validation_size"] = sel_size
     _require_in("balancing.method", cfg["balancing"]["method"], SUPPORTED_BALANCING)
     _require_in("balancing.class_weight", cfg["balancing"]["class_weight"], SUPPORTED_CLASS_WEIGHTS)
     _require_in("threshold.mode", cfg["threshold"]["mode"], SUPPORTED_THRESHOLD_MODES)
@@ -266,6 +275,10 @@ def validate_config(cfg: dict) -> dict:
         raise ValueError("runtime.n_jobs must be -1 or a positive integer.")
     cfg["runtime"]["n_jobs"] = n_jobs
     _require_in("runtime.device", cfg["runtime"]["device"], SUPPORTED_DEVICES)
+
+    hard_negative = cfg["hard_negative"]
+    if bool(hard_negative["stream_path"]) != bool(hard_negative["manifest_path"]):
+        raise ValueError("hard_negative.stream_path and hard_negative.manifest_path must be given together.")
 
     req = cfg["validation"]["required_fields"]
     unknown = [f for f in req if f not in cfg["field_mapping"]]

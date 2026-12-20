@@ -28,7 +28,7 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold, train_test_split
 
 from .data_loader import class_distribution
 from .domain_utils import get_registrable_domain
@@ -170,6 +170,49 @@ def split_events(
         raise ValueError(f"Unknown split strategy {strategy!r}")
     _check_both_classes(train, test, strategy)
     return train, test
+
+
+def validation_folds(
+    df: pd.DataFrame,
+    strategy: str,
+    n_folds: int,
+    random_seed: int = 42,
+    chronological_mode: str = "global",
+) -> Optional[list[tuple[np.ndarray, np.ndarray]]]:
+    """Positions ``(fit, val)`` of ``n_folds`` CV folds of ``df`` that mirror the split strategy.
+
+    * ``group_sld``: ``StratifiedGroupKFold`` with the SLD as group, so no SLD is on both sides.
+    * ``chronological``: ``n_folds + 1`` consecutive time blocks (per class for ``per_class``);
+      fold k fits on blocks ``0..k`` and validates on block ``k + 1`` (expanding window).
+
+    Returns ``None`` when a fold would miss a class on either side (e.g. fewer tunnel SLDs
+    than folds); callers then fall back to stratified folds.
+    """
+    labels = df["label"].to_numpy()
+    folds: list[tuple[np.ndarray, np.ndarray]] = []
+    if strategy == "group_sld":
+        groups = df["query"].map(get_registrable_domain).to_numpy()
+        try:
+            splitter = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=random_seed)
+            folds = [(np.sort(f), np.sort(v)) for f, v in splitter.split(np.zeros(len(df)), labels, groups)]
+        except ValueError:
+            return None
+    elif strategy == "chronological":
+        pos = pd.Series(np.arange(len(df)), index=df.index)
+        parts = [df] if chronological_mode == "global" else [part for _, part in df.groupby("label")]
+        blocks_per_part = [
+            np.array_split(pos.loc[_chronological_order(part).index].to_numpy(), n_folds + 1) for part in parts
+        ]
+        for k in range(n_folds):
+            fit = np.concatenate([b for blocks in blocks_per_part for b in blocks[: k + 1]])
+            val = np.concatenate([blocks[k + 1] for blocks in blocks_per_part])
+            folds.append((np.sort(fit), np.sort(val)))
+    else:
+        raise ValueError(f"validation_folds does not handle strategy {strategy!r}")
+    for fit, val in folds:
+        if set(labels[fit].tolist()) != {0, 1} or set(labels[val].tolist()) != {0, 1}:
+            return None
+    return folds
 
 
 def build_manifest(train: pd.DataFrame, test: pd.DataFrame) -> pd.DataFrame:

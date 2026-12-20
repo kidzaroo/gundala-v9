@@ -12,8 +12,8 @@ data_origin: unspecified
 output_dir: outputs/experiment_01
 
 input:
-  benign_path: data/benign.json     # label 0
-  tunnel_path: data/tunnel.json     # label 1
+  benign_path: data/benign-gt.json     # label 0
+  tunnel_path: data/tunnel-gt.json     # label 1
   format: auto                      # auto | jsonl | json_array
   encoding: utf-8
 
@@ -62,7 +62,7 @@ split:
   # chronological     : berdasarkan waktu (uji generalisasi temporal)
   # group_sld         : semua event satu SLD masuk satu subset (uji generalisasi ke domain baru;
   #                     grup window (src_ip, SLD) tidak terpotong)
-  strategy: chronological
+  strategy: group_sld
   test_size: 0.30
   chronological_mode: per_class     # global | per_class (hanya untuk chronological)
   manifest_path: null            # jika diisi, pakai manifest split yang sudah ada
@@ -77,6 +77,13 @@ features:
 windows:
   sizes: [5, 10, 15, 30, 60]     # detik
   history_policy: split_isolated
+
+window_selection:
+  # Window optimum per model dipilih dari skor VALIDATION (split dalam TRAIN dengan strategi
+  # yang sama seperti split utama; fitur window fit/val dihitung terpisah). Test tidak dipakai.
+  enabled: true
+  metric: average_precision      # average_precision | roc_auc | f1 (f1 memakai threshold run)
+  validation_size: 0.2           # porsi TRAIN untuk validation pemilihan window
 
 run_baseline: true
 

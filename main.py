@@ -37,6 +37,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--benign", help="Path to benign.json (label 0).")
     p.add_argument("--tunnel", help="Path to tunnel.json (label 1).")
+    p.add_argument("--hard-negative-stream",
+                   help="Complete traffic file that provides window history for the hard-negative set.")
+    p.add_argument("--hard-negative-manifest",
+                   help="CSV of target queries (query, category, optional subcategory and role: train | holdout | final).")
     p.add_argument("--config", default=None, help="YAML config (defaults are built in).")
     p.add_argument("--output", help="Output directory (must be new/empty unless --overwrite).")
     p.add_argument("--input-format", choices=["auto", "jsonl", "json_array"], help="Override format detection.")
@@ -79,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
         "input.benign_path": args.benign,
         "input.tunnel_path": args.tunnel,
         "input.format": args.input_format,
+        "hard_negative.stream_path": args.hard_negative_stream,
+        "hard_negative.manifest_path": args.hard_negative_manifest,
         "output_dir": args.output,
         "split.strategy": args.split_strategy,
         "split.test_size": args.test_size,
@@ -110,6 +116,8 @@ def main(argv: list[str] | None = None) -> int:
             "average_precision", "training_seconds", "inference_ms_per_event"]
     with pd.option_context("display.width", 200, "display.max_columns", 20, "display.float_format", "{:.4f}".format):
         print("\n" + results[show].to_string(index=False))
+    if cfg["hard_negative"]["manifest_path"]:
+        print(f"\nHard-negative results: {cfg['output_dir']}/hard_negative_results.csv")
     print(f"\nArtefacts written to: {cfg['output_dir']}")
     if cfg["data_origin"] != "unspecified":
         print(f"NOTE: data_origin={cfg['data_origin']}. Synthetic/smoke-test numbers are NOT research results.")

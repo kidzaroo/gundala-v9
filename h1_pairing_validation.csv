@@ -1,0 +1,6 @@
+seed,window_seconds,baseline_events,window_events,matched_events,match_rate_pct,same_population
+42,5,171081,171081,171081,100.0,True
+42,10,171081,171081,171081,100.0,True
+42,15,171081,171081,171081,100.0,True
+42,30,171081,171081,171081,100.0,True
+42,60,171081,171081,171081,100.0,True
